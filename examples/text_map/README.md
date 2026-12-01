@@ -1,0 +1,24 @@
+# Text Map
+
+The demo scrolls a text file with the same word shuffle and alternating case as `twist-app`. The scrolling characters reveal a looping video on a black background.
+
+```text
+text_map --text "input.txt" --input "clip.mp4" --delay 50000 --resolution 1280x720 --font-size 32 --output "result.mp4" --codec libx264 --fps 30 --crf 18
+```
+
+`--text` selects the text file and `--delay` sets the microseconds between chunks of up to 16 characters. The default delay is 50000. Use `0` to advance as fast as the display allows. The first pass starts uppercase by default. Pass `--lower` to start lowercase.
+
+`--input` selects a video for silent, looping playback through the glyphs. Omit it to use `intro.png`, or select another PNG with `--texture`. Use `--font-size` and `--font-path` to customize the cached glyphs.
+
+`--output` records the masked result through MXWrite at the requested resolution until you quit. `--codec` (also `--encode-codec`) selects the encoder. `--crf` and `--cq` are aliases for the same quality setting. `--fps` sets the recording rate, which defaults to the input video's reported frame rate or 30 FPS for a still image. Run `--help` for the available switches.
+
+## Controls
+
+- `Escape` - quit
+
+## How It Works
+
+The demo reads runs of ASCII letters and digits, shuffles them each pass, and joins them with spaces. It alternates case across letters and flips the starting case after each pass. The stream wraps at the window edge and scrolls upward as rows fill.
+
+Each glyph is rasterized once into a shared atlas. The renderer reuses those glyphs as the text scrolls. The fragment shader samples the image in window coordinates and uses glyph coverage to preserve antialiased edges.
+

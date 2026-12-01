@@ -732,6 +732,8 @@ if(EXAMPLES)
     mxvk_configure_mingw_target(sprite3d_example)
     add_subdirectory(examples/text_example)
     mxvk_configure_mingw_target(text_example)
+    add_subdirectory(examples/text_map)
+    mxvk_configure_mingw_target(text_map)
     add_subdirectory(examples/rain)
     mxvk_configure_mingw_target(rain)
     add_subdirectory(examples/model_example)
@@ -913,6 +915,7 @@ if(EXAMPLES)
         math3d_texture_array
         sprite3d_example
         text_example
+        text_map
         rain
         model_example
         viewer

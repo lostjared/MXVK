@@ -746,7 +746,8 @@ struct Arguments {
     FramebufferDimensions framebuffer;    ///< Software framebuffer size requested by @c --framebuffer.
     bool framebufferSpecified = false;    ///< Whether @c --framebuffer was provided.
     double fps = 0.0;                     ///< Optional FPS override (@c --fps); non-positive means unspecified.
-    int font_size = 22;                   ///< Matrix rain font size in pixels (@c --font-size).
+    int font_size = 22;                   ///< Font size in pixels (@c --font-size).
+    bool font_size_specified = false;     ///< Whether a font size was supplied.
     std::string font_path;                ///< Optional font file path (@c --font-path).
     std::string color;                    ///< Optional rain RGB tint (@c --color).
     std::string texture;                  ///< Optional texture file path (@c --texture).
@@ -810,18 +811,18 @@ struct Arguments {
  * Registers and processes the following options:
  * | Flag | Long form          | Description                                  |
  * |------|--------------------|----------------------------------------------|
- * | -h   |                    | Print help and exit                          |
+ * | -h   | --help             | Print help and exit                          |
  * | -p   | --path             | Asset directory path                         |
  * | -r   | --resolution       | Resolution as WxH (e.g. 1920x1080)           |
  * | -f   | --fullscreen       | Enable fullscreen                            |
  * |      | --fast             | Enable fast mode                             |
- * |      | --filename         | Input filename                               |
+ * |      | --input, --filename| Input filename                               |
  * |      | --model            | Model filename                               |
  * | -o   | --output           | Output filename                              |
- * | -c   | --crf              | Constant Rate Factor                         |
+ * | -c   | --crf, --cq        | Encoder quality                              |
  * |      | --encode-preset    | Encoder preset                               |
  * |      | --encode-tune      | Encoder tune                                 |
- * |      | --encode-codec     | Encoder codec policy or name                 |
+ * |      | --encode-codec, --codec | Encoder codec policy or name            |
  * |      | --encode-realtime  | Enable realtime/low-latency encoding         |
  * |      | --mxwrite-block    | Block MXWrite when its queue is full          |
  * |      | --repeat           | Enable playback or texture repetition        |
@@ -849,13 +850,16 @@ struct Arguments {
  *
  * @param argc Reference to argc from main().
  * @param argv argv from main().
- * @return Populated Arguments struct; on parse error, returns a default-valued struct.
+ * @param parser The parser, with application-specific options already registered.
+ * @param handle_extra Handles application-specific options and positional arguments.
+ * @param usage Optional usage line printed before the option list.
+ * @return Populated Arguments struct.
  */
-inline Arguments proc_args(int &argc, char **argv) {
+template <typename HandleExtra> inline Arguments proc_args(int &argc, char **argv, Argz<std::string> &parser, HandleExtra handle_extra, std::string_view usage = {}) {
     Arguments args;
     const std::string executable_name = parse_executable_name(argc > 0 ? argv[0] : nullptr);
-    Argz<std::string> parser(argc, argv);
     parser.addOptionSingle('h', "Display help message")
+        .addOptionDouble(332, "help", "Display help message")
         .addOptionSingle('v', "Print version")
         .addOptionSingleValue('p', "assets path")
         .addOptionDoubleValue('P', "path", "assets path")
@@ -865,14 +869,17 @@ inline Arguments proc_args(int &argc, char **argv) {
         .addOptionDouble('F', "fullscreen", "fullscreen")
         .addOptionDouble(301, "fast", "fast")
         .addOptionDoubleValue(256, "filename", "input filename")
+        .addOptionDoubleValue(333, "input", "input filename")
         .addOptionDoubleValue(324, "model", "model filename (.obj, .mxmod, or .mxmod.z)")
         .addOptionSingleValue('o', "output filename")
         .addOptionDoubleValue(304, "output", "output filename")
         .addOptionSingleValue('c', "crf value")
         .addOptionDoubleValue(305, "crf", "crf value")
+        .addOptionDoubleValue(334, "cq", "encoder quality (alias for --crf)")
         .addOptionDoubleValue(306, "encode-preset", "encoder preset")
         .addOptionDoubleValue(307, "encode-tune", "encoder tune")
         .addOptionDoubleValue(308, "encode-codec", "encoder codec policy or name")
+        .addOptionDoubleValue(335, "codec", "encoder codec policy or name")
         .addOptionDouble(309, "encode-realtime", "encoder realtime mode")
         .addOptionDouble(314, "mxwrite-block", "block MXWrite when its queue is full")
         .addOptionDouble(310, "repeat", "repeat playback or wrapped textures")
@@ -956,6 +963,7 @@ inline Arguments proc_args(int &argc, char **argv) {
             resource = arg.arg_value;
             break;
         case 256:
+        case 333:
             filename = arg.arg_value;
             break;
         case 324:
@@ -967,6 +975,7 @@ inline Arguments proc_args(int &argc, char **argv) {
             break;
         case 'c':
         case 305:
+        case 334:
             crf = arg.arg_value;
             break;
         case 306:
@@ -976,6 +985,7 @@ inline Arguments proc_args(int &argc, char **argv) {
             encodeTune = arg.arg_value;
             break;
         case 308:
+        case 335:
             encodeCodec = arg.arg_value;
             break;
         case 309:
@@ -1045,6 +1055,7 @@ inline Arguments proc_args(int &argc, char **argv) {
             if (font_size <= 0) {
                 throw ArgException<std::string>("Invalid numeric value for --font-size: " + arg.arg_value);
             }
+            args.font_size_specified = true;
             break;
         case 'j':
         case 317:
@@ -1067,6 +1078,10 @@ inline Arguments proc_args(int &argc, char **argv) {
             break;
         case 'h':
         case 'v':
+        case 332:
+            if (!usage.empty()) {
+                std::cout << usage << '\n';
+            }
             parser.help(std::cout);
             exit(EXIT_SUCCESS);
             break;
@@ -1106,6 +1121,9 @@ inline Arguments proc_args(int &argc, char **argv) {
             break;
         case 312:
             shader_index = parse_arg_int(arg.arg_value, "--shader-index");
+            break;
+        default:
+            handle_extra(value, arg);
             break;
         }
     }
@@ -1163,4 +1181,10 @@ inline Arguments proc_args(int &argc, char **argv) {
     args.resource = resource;
     args.resource_path = resource_path;
     return args;
+}
+
+/** @brief Parse the standard options without application-specific switches. */
+inline Arguments proc_args(int &argc, char **argv) {
+    Argz<std::string> parser(argc, argv);
+    return proc_args(argc, argv, parser, [](int, const Argument<std::string> &) {});
 }
