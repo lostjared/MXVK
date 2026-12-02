@@ -370,6 +370,14 @@ if(CV OR MXVK_CUDA_ENABLED)
     endif()
 
     if(OpenCV_FOUND)
+        # Some OpenCV packages export CUDA dependencies under CUDAToolkit::
+        # instead of the CUDA:: namespace provided by FindCUDAToolkit.
+        foreach(cuda_library IN ITEMS cudart cuda_driver)
+            if(TARGET CUDA::${cuda_library} AND NOT TARGET CUDAToolkit::${cuda_library})
+                add_library(CUDAToolkit::${cuda_library} ALIAS CUDA::${cuda_library})
+            endif()
+        endforeach()
+
         if(CV)
             message(STATUS "OpenCV support enabled (version ${OpenCV_VERSION})")
         else()
