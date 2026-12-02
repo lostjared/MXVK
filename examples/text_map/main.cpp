@@ -40,7 +40,7 @@ namespace example {
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     constexpr std::string_view USAGE = "Usage: text_map --text FILE [--delay MICROSECONDS] [--input VIDEO] [--output VIDEO] [options]";
 
-    enum Option { TEXT_FILE = 1000, DELAY, UPPER, LOWER, AS_IS };
+    enum Option { TEXT_FILE = 1000, DELAY, UPPER, LOWER, AS_IS, FONT };
 
     std::vector<std::string> read_words(const std::string &filename) {
         std::ifstream file(filename);
@@ -455,10 +455,11 @@ namespace example {
 int main(int argc, char **argv) {
     try {
         Argz<std::string> parser(argc, argv);
-        parser.addOptionDoubleValue(example::TEXT_FILE, "text", "text file to scroll").addOptionDoubleValue(example::DELAY, "delay", "microseconds between text chunks (default: 50000)").addOptionDouble(example::UPPER, "upper", "start with uppercase (default)").addOptionDouble(example::LOWER, "lower", "start with lowercase").addOptionDouble(example::AS_IS, "as-is", "preserve text order, case, symbols, and line breaks");
+        parser.addOptionDoubleValue(example::TEXT_FILE, "text", "text file to scroll").addOptionDoubleValue(example::DELAY, "delay", "microseconds between text chunks (default: 50000)").addOptionDouble(example::UPPER, "upper", "start with uppercase (default)").addOptionDouble(example::LOWER, "lower", "start with lowercase").addOptionDouble(example::AS_IS, "as-is", "preserve text order, case, symbols, and line breaks").addOptionDoubleValue(example::FONT, "font", "font file for the scrolling text (default: bundled font.ttf)");
 
         std::string text_file;
         std::string chunk_delay;
+        std::string font_path;
         std::vector<std::string> positionals;
         bool upper = true;
         bool as_is = false;
@@ -483,6 +484,9 @@ int main(int argc, char **argv) {
                 case example::AS_IS:
                     as_is = true;
                     break;
+                case example::FONT:
+                    font_path = argument.arg_value;
+                    break;
                 case '-':
                     positionals.push_back(argument.arg_value);
                     break;
@@ -490,6 +494,9 @@ int main(int argc, char **argv) {
             },
             example::USAGE);
 
+        if (!font_path.empty()) {
+            args.font_path = font_path;
+        }
         if (!positionals.empty()) {
             if (positionals.size() < 2 || positionals.size() > 3 || !text_file.empty() || !chunk_delay.empty() || (positionals.size() == 3 && !args.filename.empty())) {
                 throw ArgException<std::string>("Use --text FILE --delay MICROSECONDS [--input VIDEO], or FILE MICROSECONDS [VIDEO].");

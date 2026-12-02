@@ -10,7 +10,7 @@ text_map --text "input.txt" --input "clip.mp4" --delay 50000 --resolution 1280x7
 
 Add `--as-is` to scroll UTF-8 text in order with its original case, punctuation, symbols, line breaks, and blank lines. Spaces are preserved, and tabs advance to the next four-column tab stop. Long lines still wrap at the window edge, and the file repeats.
 
-`--input` selects a video for silent, looping playback through the glyphs. Omit it to use `intro.png`, or select another PNG with `--texture`. Use `--font-size` and `--font-path` to customize the cached glyphs.
+`--input` selects a video for silent, looping playback through the glyphs. Omit it to use `intro.png`, or select another PNG with `--texture`. The scrolling text uses the bundled `font.ttf` by default. Pass `--font "path/to/font.ttf"` or `--font-path "path/to/font.ttf"` to use another font. If both are supplied, `--font` takes precedence. Set the glyph size with `--font-size`.
 
 `--output` records the masked result through MXWrite at the requested resolution until you quit. `--codec` (also `--encode-codec`) selects the encoder. `--crf` and `--cq` are aliases for the same quality setting. `--fps` sets the recording rate, which defaults to the input video's reported frame rate or 30 FPS for a still image. Run `--help` for the available switches.
 
