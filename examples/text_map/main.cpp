@@ -23,13 +23,14 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace example {
-    constexpr std::string_view GLYPHS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    constexpr int ATLAS_COLUMNS = 16;
-    constexpr int ATLAS_ROWS = (static_cast<int>(GLYPHS.size()) + ATLAS_COLUMNS - 1) / ATLAS_COLUMNS;
+    constexpr std::u32string_view TWIST_GLYPHS = U"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    constexpr int DEFAULT_ATLAS_COLUMNS = 16;
+    constexpr int TAB_WIDTH = 4;
     constexpr int MARGIN = 15;
     constexpr int DEFAULT_FONT_SIZE = 24;
     constexpr std::size_t CHUNK_SIZE = 16;
@@ -39,7 +40,7 @@ namespace example {
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     constexpr std::string_view USAGE = "Usage: text_map --text FILE [--delay MICROSECONDS] [--input VIDEO] [--output VIDEO] [options]";
 
-    enum Option { TEXT_FILE = 1000, DELAY, UPPER, LOWER };
+    enum Option { TEXT_FILE = 1000, DELAY, UPPER, LOWER, AS_IS };
 
     std::vector<std::string> read_words(const std::string &filename) {
         std::ifstream file(filename);
@@ -65,18 +66,58 @@ namespace example {
         return words;
     }
 
+    std::u32string read_literal(const std::string &filename) {
+        std::ifstream file(filename, std::ios::binary);
+        if (!file) {
+            throw mxvk::Exception(std::format("Could not open text file: {}", filename));
+        }
+        std::string bytes;
+        for (char byte; file.get(byte);) {
+            bytes += byte;
+        }
+        if (file.bad() || !file.eof()) {
+            throw mxvk::Exception(std::format("Could not read text file: {}", filename));
+        }
+
+        const std::size_t bom_size = bytes.starts_with("\xEF\xBB\xBF") ? 3 : 0;
+        const char *cursor = bytes.data() + bom_size;
+        std::size_t remaining = bytes.size() - bom_size;
+        std::u32string text;
+        while (remaining != 0) {
+            char32_t character = SDL_StepUTF8(&cursor, &remaining);
+            if (character == U'\0') {
+                ++cursor;
+                --remaining;
+                character = SDL_INVALID_UNICODE_CODEPOINT;
+            }
+            if (character == U'\r' && remaining != 0 && *cursor == '\n') {
+                ++cursor;
+                --remaining;
+            }
+            if (character == U'\r' || character == U'\u0085' || character == U'\u2028' || character == U'\u2029') {
+                character = U'\n';
+            }
+            text += character;
+        }
+        return text;
+    }
+
     class ExampleWindow : public mxvk::VK_Window {
         mxvk::VK_Sprite *text_sprite = nullptr;
         int cell_width = 0;
         int cell_height = 0;
+        int atlas_columns = 0;
+        int atlas_rows = 0;
+        std::unordered_map<char32_t, int> glyph_indices;
         std::vector<std::string> words;
         std::mt19937 random{std::random_device{}()};
         bool upper;
         Microseconds delay;
         std::chrono::time_point<Clock, Microseconds> last_output{};
-        std::string pass;
+        std::u32string pass;
         std::size_t pass_position = 0;
-        std::deque<char> visible;
+        std::deque<char32_t> visible;
+        std::vector<std::size_t> row_starts;
 #ifdef MXVK_WITH_FFMPEG_CAPTURE
         mxvk::VK_FF_Capture video;
         std::string video_path;
@@ -100,28 +141,49 @@ namespace example {
 #endif
 
       public:
-        ExampleWindow(const Arguments &args, std::vector<std::string> input_words, Microseconds chunk_delay, bool start_upper) : mxvk::VK_Window("MXVK Text Map", args.width, args.height, args.fullscreen, MXVK_VALIDATION, args.enable_vsync), words(std::move(input_words)), upper(start_upper), delay(chunk_delay) {
+        ExampleWindow(const Arguments &args, std::vector<std::string> input_words, std::u32string literal, Microseconds chunk_delay, bool start_upper) : mxvk::VK_Window("MXVK Text Map", args.width, args.height, args.fullscreen, MXVK_VALIDATION, args.enable_vsync), words(std::move(input_words)), upper(start_upper), delay(chunk_delay), pass(std::move(literal)) {
             const std::string asset_path = (args.path.empty() || args.path == "." ? std::string(text_map_ASSET_DIR) : args.path) + "/data/";
             const mxvk::Font font(args.font_path.empty() ? asset_path + "font.ttf" : args.font_path, args.font_size_specified ? args.font_size : DEFAULT_FONT_SIZE);
             cell_height = TTF_GetFontLineSkip(font.get());
             std::vector<Surface> glyphs;
-            glyphs.reserve(GLYPHS.size());
-            for (const char letter : GLYPHS) {
-                Surface glyph(TTF_RenderText_Blended(font.get(), &letter, 1, {255, 255, 255, 255}), SDL_DestroySurface);
+            const std::u32string_view characters = words.empty() ? std::u32string_view(pass) : TWIST_GLYPHS;
+            for (const char32_t character : characters) {
+                if (character == U' ' || character == U'\t' || character == U'\n' || !glyph_indices.try_emplace(character, static_cast<int>(glyphs.size())).second) {
+                    continue;
+                }
+                char utf8[5]{};
+                const std::size_t length = SDL_UCS4ToUTF8(character, utf8) - utf8;
+                Surface glyph(TTF_RenderText_Blended(font.get(), utf8, length, {255, 255, 255, 255}), SDL_DestroySurface);
                 if (!glyph) {
-                    throw mxvk::Exception(std::format("Could not render glyph '{}': {}", letter, SDL_GetError()));
+                    glyph.reset(TTF_RenderGlyph_Blended(font.get(), character, {255, 255, 255, 255}));
+                }
+                if (!glyph) {
+                    throw mxvk::Exception(std::format("Could not render glyph '{}': {}", utf8, SDL_GetError()));
                 }
                 cell_width = std::max(cell_width, glyph->w);
                 cell_height = std::max(cell_height, glyph->h);
                 glyphs.push_back(std::move(glyph));
             }
-            Surface atlas(SDL_CreateSurface(cell_width * ATLAS_COLUMNS, cell_height * ATLAS_ROWS, SDL_PIXELFORMAT_RGBA32), SDL_DestroySurface);
+            cell_width = std::max(1, cell_width);
+            cell_height = std::max(1, cell_height);
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(getPhysicalDevice(), &properties);
+            const int texture_limit = static_cast<int>(properties.limits.maxImageDimension2D);
+            const int max_columns = texture_limit / cell_width;
+            const int max_rows = texture_limit / cell_height;
+            const int glyph_count = std::max(1, static_cast<int>(glyphs.size()));
+            if (max_columns == 0 || max_rows == 0 || (glyph_count - 1) / max_rows >= max_columns) {
+                throw mxvk::Exception("The glyph atlas exceeds the device texture limit.");
+            }
+            atlas_columns = std::clamp(DEFAULT_ATLAS_COLUMNS, 1 + (glyph_count - 1) / max_rows, max_columns);
+            atlas_rows = 1 + (glyph_count - 1) / atlas_columns;
+            Surface atlas(SDL_CreateSurface(cell_width * atlas_columns, cell_height * atlas_rows, SDL_PIXELFORMAT_RGBA32), SDL_DestroySurface);
             if (!atlas || !SDL_FillSurfaceRect(atlas.get(), nullptr, 0)) {
                 throw mxvk::Exception(std::format("Could not create glyph atlas: {}", SDL_GetError()));
             }
             for (int i = 0; i < static_cast<int>(glyphs.size()); ++i) {
                 SDL_Surface *glyph = glyphs[i].get();
-                const SDL_Rect position{i % ATLAS_COLUMNS * cell_width, i / ATLAS_COLUMNS * cell_height, glyph->w, glyph->h};
+                const SDL_Rect position{i % atlas_columns * cell_width, i / atlas_columns * cell_height, glyph->w, glyph->h};
                 if (!SDL_SetSurfaceBlendMode(glyph, SDL_BLENDMODE_NONE) || !SDL_BlitSurface(glyph, nullptr, atlas.get(), &position)) {
                     throw mxvk::Exception(std::format("Could not copy glyph into atlas: {}", SDL_GetError()));
                 }
@@ -152,7 +214,7 @@ namespace example {
             }
 
             const mxvk::VK_Sprite *glyph_atlas = createSprite(atlas.get());
-            text_sprite = createSprite(background.get(), asset_path + "sprite.vert.spv", args.fragmentPath.empty() ? asset_path + "fragment.frag.spv" : args.fragmentPath);
+            text_sprite = createSprite(background.get(), asset_path + "text_map.vert.spv", args.fragmentPath.empty() ? asset_path + "text_map.frag.spv" : args.fragmentPath);
             text_sprite->shareOriginalFrameTexture(*glyph_atlas);
 #ifdef MXVK_WITH_FFMPEG_CAPTURE
             if (!args.output.empty()) {
@@ -209,23 +271,56 @@ namespace example {
                     last_output = now;
                 }
             }
-            while (visible.size() > capacity) {
-                visible.erase(visible.begin(), visible.begin() + columns);
-            }
-
-            for (std::size_t i = 0; i < visible.size(); ++i) {
-                if (visible[i] == ' ') {
-                    continue;
-                }
-                const auto glyph = static_cast<int>(GLYPHS.find(visible[i]));
-                text_sprite->setShaderParams(static_cast<float>(glyph % ATLAS_COLUMNS) / ATLAS_COLUMNS, static_cast<float>(glyph / ATLAS_COLUMNS) / ATLAS_ROWS, 1.0f / ATLAS_COLUMNS, 1.0f / ATLAS_ROWS);
-                const int x = MARGIN + static_cast<int>(i % columns) * cell_width;
-                const int y = MARGIN + static_cast<int>(i / columns) * cell_height;
-                text_sprite->drawSpriteRect(x, y, cell_width, cell_height);
-            }
+            draw_text(columns, rows);
         }
 
       private:
+        static int next_tab_column(int column, int columns) { return std::min(columns, column + TAB_WIDTH - column % TAB_WIDTH); }
+
+        void draw_text(int columns, int rows) {
+            row_starts.clear();
+            row_starts.push_back(0);
+            int column = 0;
+            for (std::size_t i = 0; i < visible.size(); ++i) {
+                const char32_t character = visible[i];
+                if (character == U'\n') {
+                    row_starts.push_back(i + 1);
+                    column = 0;
+                    continue;
+                }
+                if (column == columns) {
+                    row_starts.push_back(i);
+                    column = 0;
+                }
+                column = character == U'\t' ? next_tab_column(column, columns) : column + 1;
+            }
+
+            const std::size_t row_count = row_starts.size();
+            const std::size_t first_row = row_count - std::min(row_count, static_cast<std::size_t>(rows));
+            row_starts.push_back(visible.size());
+            for (std::size_t row = first_row; row < row_count; ++row) {
+                column = 0;
+                const int y = MARGIN + static_cast<int>(row - first_row) * cell_height;
+                for (std::size_t i = row_starts[row]; i < row_starts[row + 1]; ++i) {
+                    const char32_t character = visible[i];
+                    if (character == U'\n') {
+                        break;
+                    }
+                    if (character == U'\t') {
+                        column = next_tab_column(column, columns);
+                        continue;
+                    }
+                    if (character != U' ') {
+                        const int glyph = glyph_indices.at(character);
+                        text_sprite->setShaderParams(static_cast<float>(glyph % atlas_columns) / atlas_columns, static_cast<float>(glyph / atlas_columns) / atlas_rows, 1.0f / atlas_columns, 1.0f / atlas_rows);
+                        text_sprite->drawSpriteRect(MARGIN + column * cell_width, y, cell_width, cell_height);
+                    }
+                    ++column;
+                }
+            }
+            visible.erase(visible.begin(), visible.begin() + row_starts[first_row]);
+        }
+
 #ifdef MXVK_WITH_FFMPEG_CAPTURE
         void open_recording(const Arguments &args) {
             const double fps = args.fps > 0.0 ? args.fps : video.is_open() ? video.fps() : 30.0;
@@ -331,19 +426,21 @@ namespace example {
 
         void append_chunk() {
             if (pass_position == pass.size()) {
-                std::ranges::shuffle(words, random);
-                pass.clear();
-                bool uppercase = upper;
-                for (const std::string &word : words) {
-                    for (const unsigned char byte : word) {
-                        pass += static_cast<char>(uppercase ? std::toupper(byte) : std::tolower(byte));
-                        if (std::isalpha(byte)) {
-                            uppercase = !uppercase;
+                if (!words.empty()) {
+                    std::ranges::shuffle(words, random);
+                    pass.clear();
+                    bool uppercase = upper;
+                    for (const std::string &word : words) {
+                        for (const unsigned char byte : word) {
+                            pass += static_cast<char32_t>(uppercase ? std::toupper(byte) : std::tolower(byte));
+                            if (std::isalpha(byte)) {
+                                uppercase = !uppercase;
+                            }
                         }
+                        pass += U' ';
                     }
-                    pass += ' ';
+                    upper = !upper;
                 }
-                upper = !upper;
                 pass_position = 0;
             }
 
@@ -358,12 +455,13 @@ namespace example {
 int main(int argc, char **argv) {
     try {
         Argz<std::string> parser(argc, argv);
-        parser.addOptionDoubleValue(example::TEXT_FILE, "text", "text file to scroll").addOptionDoubleValue(example::DELAY, "delay", "microseconds between text chunks (default: 50000)").addOptionDouble(example::UPPER, "upper", "start with uppercase (default)").addOptionDouble(example::LOWER, "lower", "start with lowercase");
+        parser.addOptionDoubleValue(example::TEXT_FILE, "text", "text file to scroll").addOptionDoubleValue(example::DELAY, "delay", "microseconds between text chunks (default: 50000)").addOptionDouble(example::UPPER, "upper", "start with uppercase (default)").addOptionDouble(example::LOWER, "lower", "start with lowercase").addOptionDouble(example::AS_IS, "as-is", "preserve text order, case, symbols, and line breaks");
 
         std::string text_file;
         std::string chunk_delay;
         std::vector<std::string> positionals;
         bool upper = true;
+        bool as_is = false;
         Arguments args = proc_args(
             argc,
             argv,
@@ -381,6 +479,9 @@ int main(int argc, char **argv) {
                     break;
                 case example::LOWER:
                     upper = false;
+                    break;
+                case example::AS_IS:
+                    as_is = true;
                     break;
                 case '-':
                     positionals.push_back(argument.arg_value);
@@ -421,11 +522,17 @@ int main(int argc, char **argv) {
                 throw ArgException<std::string>("The output file must differ from the video and text inputs.");
             }
         }
-        auto words = example::read_words(text_file);
-        if (words.empty()) {
+        std::vector<std::string> words;
+        std::u32string literal;
+        if (as_is) {
+            literal = example::read_literal(text_file);
+        } else {
+            words = example::read_words(text_file);
+        }
+        if (words.empty() && literal.empty()) {
             return EXIT_SUCCESS;
         }
-        example::ExampleWindow ex_window(args, std::move(words), example::Microseconds(delay), upper);
+        example::ExampleWindow ex_window(args, std::move(words), std::move(literal), example::Microseconds(delay), upper);
         ex_window.run();
     } catch (const mxvk::Exception &e) {
         std::cerr << std::format("mxvk: Exception: {}\n", e.text());

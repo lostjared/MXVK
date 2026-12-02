@@ -13,8 +13,8 @@ set(text_map_SHADER_OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 
 set(text_map_VERTEX_SHADER ${text_map_SHADER_SOURCE_DIR}/vertex.vert)
 set(text_map_FRAGMENT_SHADER ${text_map_SHADER_SOURCE_DIR}/fragment.frag)
-set(text_map_VERTEX_SPV ${text_map_SHADER_OUTPUT_DIR}/sprite.vert.spv)
-set(text_map_FRAGMENT_SPV ${text_map_SHADER_OUTPUT_DIR}/fragment.frag.spv)
+set(text_map_VERTEX_SPV ${text_map_SHADER_OUTPUT_DIR}/text_map.vert.spv)
+set(text_map_FRAGMENT_SPV ${text_map_SHADER_OUTPUT_DIR}/text_map.frag.spv)
 
 add_custom_command(
     OUTPUT ${text_map_VERTEX_SPV}
@@ -34,40 +34,39 @@ add_custom_command(
     VERBATIM
 )
 
-add_custom_target(text_map_shaders
+get_target_property(text_map_RUNTIME_DIR text_map RUNTIME_OUTPUT_DIRECTORY)
+if(NOT text_map_RUNTIME_DIR)
+    set(text_map_RUNTIME_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+if(CMAKE_CONFIGURATION_TYPES AND NOT text_map_RUNTIME_DIR MATCHES "\\$<")
+    string(APPEND text_map_RUNTIME_DIR "/$<CONFIG>")
+endif()
+set(text_map_DATA_DIRS "${CMAKE_CURRENT_BINARY_DIR}/data" "${text_map_RUNTIME_DIR}/data")
+list(REMOVE_DUPLICATES text_map_DATA_DIRS)
+
+set(text_map_RUNTIME_DATA_COMMANDS)
+foreach(text_map_DATA_DIR IN LISTS text_map_DATA_DIRS)
+    list(APPEND text_map_RUNTIME_DATA_COMMANDS
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${text_map_DATA_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/data/font.ttf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/data/intro.png"
+            "${text_map_VERTEX_SPV}"
+            "${text_map_FRAGMENT_SPV}"
+            "${text_map_DATA_DIR}"
+    )
+endforeach()
+
+add_custom_target(text_map_runtime_data
+    ${text_map_RUNTIME_DATA_COMMANDS}
     DEPENDS
         ${text_map_VERTEX_SPV}
         ${text_map_FRAGMENT_SPV}
-)
-
-add_dependencies(text_map text_map_shaders)
-target_compile_definitions(text_map PRIVATE
-    text_map_SHADER_DIR="${text_map_SHADER_OUTPUT_DIR}"
-    text_map_ASSET_DIR="$<TARGET_FILE_DIR:text_map>"
-)
-
-set(text_map_FONT_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/data/font.ttf)
-set(text_map_IMAGE_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/data/intro.png)
-
-add_custom_command(TARGET text_map POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:text_map>/data
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_CURRENT_SOURCE_DIR}/data
-        $<TARGET_FILE_DIR:text_map>/data
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${text_map_FONT_SOURCE}
-        $<TARGET_FILE_DIR:text_map>/data/font.ttf
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${text_map_IMAGE_SOURCE}
-        $<TARGET_FILE_DIR:text_map>/data/intro.png
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${text_map_VERTEX_SPV}
-        $<TARGET_FILE_DIR:text_map>/data/sprite.vert.spv
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${text_map_VERTEX_SPV}
-        $<TARGET_FILE_DIR:text_map>/data/sprite_vert.spv
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${text_map_FRAGMENT_SPV}
-        $<TARGET_FILE_DIR:text_map>/data/fragment.frag.spv
     COMMENT "Copying text_map assets to runtime output directory"
+    VERBATIM
+)
+
+add_dependencies(text_map text_map_runtime_data)
+target_compile_definitions(text_map PRIVATE
+    text_map_ASSET_DIR="$<TARGET_FILE_DIR:text_map>"
 )
