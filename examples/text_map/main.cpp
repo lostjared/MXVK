@@ -38,9 +38,9 @@ namespace example {
     using Clock = std::chrono::steady_clock;
     using Microseconds = std::chrono::microseconds;
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
-    constexpr std::string_view USAGE = "Usage: text_map --text FILE [--delay MICROSECONDS] [--input VIDEO] [--output VIDEO] [options]";
+    constexpr std::string_view USAGE = "Usage: text_map --text FILE [--delay MICROSECONDS] [--input VIDEO | --image PNG] [--stop] [--output VIDEO] [options]";
 
-    enum Option { TEXT_FILE = 1000, DELAY, UPPER, LOWER, AS_IS, FONT };
+    enum Option { TEXT_FILE = 1000, DELAY, UPPER, LOWER, AS_IS, FONT, IMAGE, STOP };
 
     std::vector<std::string> read_words(const std::string &filename) {
         std::ifstream file(filename);
@@ -127,6 +127,7 @@ namespace example {
         int video_pitch = 0;
         Clock::duration video_interval{};
         Clock::time_point next_video_frame{};
+        bool stop_at_video_end = false;
         Writer writer;
         bool recording = false;
         bool record_this_frame = false;
@@ -223,7 +224,10 @@ namespace example {
 #endif
         }
 
-        void run() {
+        void run([[maybe_unused]] bool stop) {
+#ifdef MXVK_WITH_FFMPEG_CAPTURE
+            stop_at_video_end = stop;
+#endif
             loop();
 #ifdef MXVK_WITH_FFMPEG_CAPTURE
             if (recording) {
@@ -247,7 +251,11 @@ namespace example {
             const std::size_t capacity = static_cast<std::size_t>(columns) * rows;
             const auto frame_time = Clock::now();
 #ifdef MXVK_WITH_FFMPEG_CAPTURE
-            update_video(frame_time);
+            if (!update_video(frame_time)) {
+                setFrameReadbackEnabled(false);
+                exit();
+                return;
+            }
             if (recording) {
                 record_time = frame_time;
                 if (next_record_frame.time_since_epoch().count() == 0.0) {
@@ -395,16 +403,16 @@ namespace example {
             }
         }
 
-        void update_video(Clock::time_point now) {
+        bool update_video(Clock::time_point now) {
             if (!video.is_open()) {
-                return;
+                return true;
             }
             if (next_video_frame == Clock::time_point{}) {
                 next_video_frame = now + video_interval;
-                return;
+                return true;
             }
             if (now < next_video_frame) {
-                return;
+                return true;
             }
 
             constexpr int MAX_SKIPPED_FRAMES = 8;
@@ -415,12 +423,16 @@ namespace example {
                 next_video_frame += video_interval;
             }
             if (!video.readRgba(video_pixels, video_width, video_height, video_pitch)) {
+                if (stop_at_video_end) {
+                    return false;
+                }
                 if ((!video.seek_start() && !video.open(video_path)) || !video.readRgba(video_pixels, video_width, video_height, video_pitch)) {
                     throw mxvk::Exception(std::format("Could not restart video: {}", video_path));
                 }
             }
             text_sprite->updateTexture(video_pixels.data(), video_width, video_height, video_pitch);
             next_video_frame = std::max(next_video_frame + video_interval, now);
+            return true;
         }
 #endif
 
@@ -455,14 +467,17 @@ namespace example {
 int main(int argc, char **argv) {
     try {
         Argz<std::string> parser(argc, argv);
-        parser.addOptionDoubleValue(example::TEXT_FILE, "text", "text file to scroll").addOptionDoubleValue(example::DELAY, "delay", "microseconds between text chunks (default: 50000)").addOptionDouble(example::UPPER, "upper", "start with uppercase (default)").addOptionDouble(example::LOWER, "lower", "start with lowercase").addOptionDouble(example::AS_IS, "as-is", "preserve text order, case, symbols, and line breaks").addOptionDoubleValue(example::FONT, "font", "font file for the scrolling text (default: bundled font.ttf)");
+        parser.addOptionDoubleValue(example::TEXT_FILE, "text", "text file to scroll").addOptionDoubleValue(example::DELAY, "delay", "microseconds between text chunks (default: 50000)").addOptionDouble(example::UPPER, "upper", "start with uppercase (default)").addOptionDouble(example::LOWER, "lower", "start with lowercase").addOptionDouble(example::AS_IS, "as-is", "preserve text order, case, symbols, and line breaks").addOptionDoubleValue(example::FONT, "font", "font file for the scrolling text (default: bundled font.ttf)").addOptionDoubleValue(example::IMAGE, "image", "PNG image to reveal through the text");
+        parser.addOptionDouble(example::STOP, "stop", "exit at the end of the input video and finalize any recording");
 
         std::string text_file;
         std::string chunk_delay;
         std::string font_path;
+        std::string image_path;
         std::vector<std::string> positionals;
         bool upper = true;
         bool as_is = false;
+        bool stop = false;
         Arguments args = proc_args(
             argc,
             argv,
@@ -487,6 +502,15 @@ int main(int argc, char **argv) {
                 case example::FONT:
                     font_path = argument.arg_value;
                     break;
+                case example::IMAGE:
+                    image_path = argument.arg_value;
+                    if (image_path.empty()) {
+                        throw ArgException<std::string>("Provide a PNG file with --image PNG.");
+                    }
+                    break;
+                case example::STOP:
+                    stop = true;
+                    break;
                 case '-':
                     positionals.push_back(argument.arg_value);
                     break;
@@ -499,7 +523,7 @@ int main(int argc, char **argv) {
         }
         if (!positionals.empty()) {
             if (positionals.size() < 2 || positionals.size() > 3 || !text_file.empty() || !chunk_delay.empty() || (positionals.size() == 3 && !args.filename.empty())) {
-                throw ArgException<std::string>("Use --text FILE --delay MICROSECONDS [--input VIDEO], or FILE MICROSECONDS [VIDEO].");
+                throw ArgException<std::string>("Use --text FILE --delay MICROSECONDS [--input VIDEO | --image PNG], or FILE MICROSECONDS [VIDEO].");
             }
             text_file = positionals[0];
             chunk_delay = positionals[1];
@@ -507,8 +531,17 @@ int main(int argc, char **argv) {
                 args.filename = positionals[2];
             }
         }
+        if (!image_path.empty()) {
+            if (!args.filename.empty()) {
+                throw ArgException<std::string>("Choose either --image PNG or a video input.");
+            }
+            args.texture = std::move(image_path);
+        }
         if (text_file.empty()) {
             throw ArgException<std::string>("Provide a text file with --text FILE. See --help for options.");
+        }
+        if (stop && args.filename.empty()) {
+            throw ArgException<std::string>("--stop requires a video input.");
         }
         example::Microseconds::rep delay = 50000;
         if (!chunk_delay.empty()) {
@@ -525,8 +558,9 @@ int main(int argc, char **argv) {
 #endif
         if (!args.output.empty()) {
             std::error_code error;
-            if (std::filesystem::equivalent(args.output, text_file, error) || (!args.filename.empty() && std::filesystem::equivalent(args.output, args.filename, error))) {
-                throw ArgException<std::string>("The output file must differ from the video and text inputs.");
+            const std::string &media_path = args.filename.empty() ? args.texture : args.filename;
+            if (std::filesystem::equivalent(args.output, text_file, error) || (!media_path.empty() && std::filesystem::equivalent(args.output, media_path, error))) {
+                throw ArgException<std::string>("The output file must differ from the text and media inputs.");
             }
         }
         std::vector<std::string> words;
@@ -540,7 +574,7 @@ int main(int argc, char **argv) {
             return EXIT_SUCCESS;
         }
         example::ExampleWindow ex_window(args, std::move(words), std::move(literal), example::Microseconds(delay), upper);
-        ex_window.run();
+        ex_window.run(stop);
     } catch (const mxvk::Exception &e) {
         std::cerr << std::format("mxvk: Exception: {}\n", e.text());
         return EXIT_FAILURE;
