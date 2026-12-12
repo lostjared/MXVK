@@ -60,6 +60,15 @@ namespace mxvk {
         /** @brief Register a command callback. Return true to indicate the command was handled. */
         void setCommandCallback(CommandCallback callback);
 
+        /** @brief Route submitted lines, including empty lines, to an input reader while set. */
+        void setLineInputCallback(std::function<void(const std::string &)> callback);
+
+        /** @brief Expand the panel to the swapchain extent with an optional pixel inset. */
+        void setFullscreenPanel(bool enabled, int inset = 0) noexcept {
+            fullscreen_panel = enabled;
+            fullscreen_panel_inset = inset;
+        }
+
         /** @brief Set the input prompt text. */
         void setPrompt(const std::string &prompt);
 
@@ -155,6 +164,8 @@ namespace mxvk {
         int scrollbar_thumb_h = 0;
         bool scrollbar_dragging = false;
         bool sprite_y_origin_top_left = false;
+        bool fullscreen_panel = false;
+        int fullscreen_panel_inset = 0;
         int scrollbar_drag_offset = 0;
         std::size_t scroll_offset = 0;
         std::size_t last_visible_line_count = 16;
@@ -177,6 +188,7 @@ namespace mxvk {
         SDL_Color info_color{170, 170, 210, 255};
         Font console_font{};
         CommandCallback commandCallback{};
+        std::function<void(const std::string &)> line_input_callback;
     };
 
     using Console = VK_Console;

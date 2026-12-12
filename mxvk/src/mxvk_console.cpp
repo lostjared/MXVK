@@ -45,6 +45,13 @@ namespace mxvk {
 
     void VK_Console::setCommandCallback(CommandCallback callback) { commandCallback = std::move(callback); }
 
+    void VK_Console::setLineInputCallback(std::function<void(const std::string &)> callback) {
+        input.clear();
+        cursor_pos = 0;
+        history_index = -1;
+        line_input_callback = std::move(callback);
+    }
+
     void VK_Console::setPrompt(const std::string &prompt) {
         if (!prompt.empty()) {
             promptText = prompt;
@@ -339,6 +346,14 @@ namespace mxvk {
     }
 
     void VK_Console::submitInput() {
+        if (windowPtr && line_input_callback) {
+            printLine(promptText + input);
+            line_input_callback(input);
+            input.clear();
+            cursor_pos = 0;
+            history_index = -1;
+            return;
+        }
         if (input.empty() || windowPtr == nullptr) {
             input.clear();
             cursor_pos = 0;
@@ -492,6 +507,15 @@ namespace mxvk {
         const int screen_w = static_cast<int>(extent.width);
         const int screen_h = static_cast<int>(extent.height);
         if (screen_w <= 0 || screen_h <= 0) {
+            return;
+        }
+
+        if (fullscreen_panel) {
+            const int inset = std::clamp(fullscreen_panel_inset, 0, (std::min(screen_w, screen_h) - 1) / 2);
+            panel_x = inset;
+            panel_y = inset;
+            panel_w = screen_w - inset * 2;
+            panel_h = screen_h - inset * 2;
             return;
         }
 
