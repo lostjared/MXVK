@@ -11,14 +11,33 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <memory>
 #include <sstream>
 
 namespace mxvk {
+
+    namespace {
+        std::size_t next_utf8_offset(std::string_view text, std::size_t offset) {
+            do {
+                ++offset;
+            } while (offset < text.size() && (static_cast<unsigned char>(text[offset]) & 0xc0) == 0x80);
+            return offset;
+        }
+
+        std::size_t previous_utf8_offset(std::string_view text, std::size_t offset) {
+            do {
+                --offset;
+            } while (offset > 0 && (static_cast<unsigned char>(text[offset]) & 0xc0) == 0x80);
+            return offset;
+        }
+    } // namespace
 
     void VK_Console::attach(VK_Window &window, const std::string &fontPath, const int fontSize) {
         windowPtr = &window;
         setFont(fontPath, fontSize);
         panel_sprite = nullptr;
+        selection_sprite = nullptr;
+        clearSelection();
         cursor_sprite = nullptr;
         scroll_track_sprite = nullptr;
         scroll_thumb_sprite = nullptr;
@@ -49,11 +68,13 @@ namespace mxvk {
         input.clear();
         cursor_pos = 0;
         history_index = -1;
+        clearInputSelection();
         line_input_callback = std::move(callback);
     }
 
     void VK_Console::setPrompt(const std::string &prompt) {
-        if (!prompt.empty()) {
+        if (!prompt.empty() && prompt != promptText) {
+            clearInputSelection();
             promptText = prompt;
         }
     }
@@ -72,6 +93,8 @@ namespace mxvk {
             scroll_offset = 0;
         } else {
             visible = false;
+            clearSelection();
+            scrollbar_dragging = false;
             fade_start_alpha = fade_alpha;
             fade_target_alpha = 0.0f;
             fade_start_ns = SDL_GetTicksNS();
@@ -141,6 +164,8 @@ namespace mxvk {
     }
 
     void VK_Console::clear() {
+        clearSelection();
+        first_output_line = 0;
         total_line_chars = 0;
         lines.clear();
         invalidateWrappedCache();
@@ -167,6 +192,10 @@ namespace mxvk {
         while (!lines.empty() && (lines.size() > max_lines || total_line_chars > max_total_chars)) {
             total_line_chars -= lines.front().text.size();
             lines.pop_front();
+            ++first_output_line;
+        }
+        if (selection_anchor && std::min(selection_anchor->line, selection_end.line) < first_output_line) {
+            clearSelection();
         }
         wrapped_cache_dirty = true;
     }
@@ -218,13 +247,18 @@ namespace mxvk {
         wrapped_cache_width = maxWidth;
         wrapped_cache_dirty = false;
 
+        std::size_t line_id = first_output_line;
         for (const OutputLine &line : lines) {
-            const std::vector<std::string> rows = wrapTextToWidth(line.text, maxWidth);
-            wrapped_cache_line_count += rows.size();
-            for (const std::string &row : rows) {
-                wrapped_cache.push_back(OutputLine{row, line.color});
+            auto rows = wrapTextToWidth(line.text, maxWidth);
+            std::size_t offset = 0;
+            for (std::string &row : rows) {
+                const auto size = row.size();
+                wrapped_cache.push_back(WrappedRow{std::move(row), line.color, line_id, offset});
+                offset += size;
             }
+            ++line_id;
         }
+        wrapped_cache_line_count = wrapped_cache.size();
     }
 
     std::vector<std::string> VK_Console::wrapTextToWidth(const std::string &text, const int maxWidth) const {
@@ -272,20 +306,15 @@ namespace mxvk {
             }
 
             std::string fragment;
-            for (char ch : token) {
-                const std::string candidate = fragment + ch;
-                if (!fragment.empty() && measureTextWidth(candidate) > maxWidth) {
+            for (std::size_t offset = 0; offset < token.size();) {
+                const std::size_t next = next_utf8_offset(token, offset);
+                const std::string glyph = token.substr(offset, next - offset);
+                if (!fragment.empty() && measureTextWidth(fragment + glyph) > maxWidth) {
                     appendChunk(std::move(fragment));
                     fragment.clear();
                 }
-                fragment.push_back(ch);
-                if (measureTextWidth(fragment) > maxWidth) {
-                    const char last = fragment.back();
-                    fragment.pop_back();
-                    appendChunk(std::move(fragment));
-                    fragment.clear();
-                    fragment.push_back(last);
-                }
+                fragment += glyph;
+                offset = next;
             }
             current += fragment;
         }
@@ -542,16 +571,16 @@ namespace mxvk {
             glyph_h = 18;
         }
 
-        const int line_height = std::max(1, glyph_h + 2);
+        line_height = std::max(1, glyph_h + 2);
         const int padding = 10;
         const int title_y = panel_y + padding;
         const int first_line_y = title_y + line_height;
-        const int input_y = panel_y + panel_h - padding - line_height;
-        const int available_height = std::max(line_height, input_y - first_line_y - 6);
+        input_y = panel_y + panel_h - padding - line_height;
+        const int available_height = std::max(0, input_y - first_line_y - 6);
 
         content_top_y = first_line_y;
         content_bottom_y = first_line_y + available_height;
-        last_visible_line_count = std::max<std::size_t>(1, static_cast<std::size_t>(available_height / line_height));
+        last_visible_line_count = static_cast<std::size_t>(available_height / line_height);
         if (follow_tail) {
             scroll_offset = 0;
         }
@@ -627,6 +656,168 @@ namespace mxvk {
         follow_tail = (scroll_offset == 0);
     }
 
+    void VK_Console::clearSelection() noexcept {
+        selection_anchor.reset();
+        selecting = false;
+    }
+
+    void VK_Console::clearInputSelection() noexcept {
+        if (selection_anchor && (selection_anchor->line == INPUT_LINE || selection_end.line == INPUT_LINE)) {
+            clearSelection();
+        }
+    }
+
+    void VK_Console::copySelection() {
+        if (!selection_anchor || *selection_anchor == selection_end) {
+            return;
+        }
+
+        const auto start = std::min(*selection_anchor, selection_end);
+        const auto end = std::max(*selection_anchor, selection_end);
+        std::string text;
+        const auto append = [&](std::size_t line, const std::string &value) {
+            const std::size_t from = line == start.line ? start.offset : 0;
+            const std::size_t to = line == end.line ? end.offset : value.size();
+            text.append(value, from, to - from);
+            if (line != end.line) {
+                text.push_back('\n');
+            }
+        };
+
+        if (start.line != INPUT_LINE) {
+            const std::size_t last = std::min(end.line, first_output_line + lines.size() - 1);
+            for (std::size_t line = start.line; line <= last; ++line) {
+                append(line, lines[line - first_output_line].text);
+            }
+        }
+        if (end.line == INPUT_LINE) {
+            append(INPUT_LINE, promptText + input);
+        }
+        if (SDL_SetClipboardText(text.c_str())) {
+            clearSelection();
+        }
+    }
+
+    void VK_Console::pasteClipboard() {
+        const std::unique_ptr<char, decltype(&SDL_free)> clipboard(SDL_GetClipboardText(), SDL_free);
+        if (!clipboard) {
+            return;
+        }
+
+        const std::string_view text(clipboard.get());
+        std::string pasted;
+        pasted.reserve(text.size());
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '\r') {
+                pasted.push_back('\n');
+                if (i + 1 < text.size() && text[i + 1] == '\n') {
+                    ++i;
+                }
+            } else {
+                pasted.push_back(text[i]);
+            }
+        }
+        insertInput(pasted);
+    }
+
+    void VK_Console::insertInput(std::string_view text) {
+        if (text.empty()) {
+            return;
+        }
+        clearInputSelection();
+        input.insert(cursor_pos, text);
+        cursor_pos += text.size();
+    }
+
+    std::string VK_Console::displayInput() const {
+        std::string line = promptText + input;
+        // Keep the live prompt on one row and preserve the offsets used for selection.
+        std::replace(line.begin() + promptText.size(), line.end(), '\n', ' ');
+        return line;
+    }
+
+    void VK_Console::ensureSelectionSprite(float alpha) {
+        const auto opacity = static_cast<Uint8>(std::lround(220.0 * alpha));
+        if (selection_sprite != nullptr && selection_alpha == opacity) {
+            return;
+        }
+        SDL_Surface *surface = SDL_CreateSurface(2, 2, SDL_PIXELFORMAT_RGBA32);
+        if (surface == nullptr) {
+            return;
+        }
+        const auto *format = SDL_GetPixelFormatDetails(SDL_PIXELFORMAT_RGBA32);
+        SDL_FillSurfaceRect(surface, nullptr, SDL_MapRGBA(format, nullptr, 48, 104, 174, opacity));
+        if (selection_sprite == nullptr) {
+            try {
+                selection_sprite = windowPtr->createSprite(surface);
+            } catch (...) {
+                selection_sprite = nullptr;
+            }
+        } else {
+            selection_sprite->updateTexture(surface);
+        }
+        selection_alpha = opacity;
+        SDL_DestroySurface(surface);
+    }
+
+    std::size_t VK_Console::visibleRowCount() const noexcept {
+        return std::min({last_visible_line_count, max_visible_lines, wrapped_cache.size()});
+    }
+
+    std::size_t VK_Console::visibleRowStart() const noexcept {
+        return wrapped_cache.size() - std::min(wrapped_cache.size(), visibleRowCount() + scroll_offset);
+    }
+
+    std::size_t VK_Console::textOffsetAtX(const std::string &text, float x) const {
+        int left = 0;
+        for (std::size_t offset = 0; offset < text.size();) {
+            const std::size_t next = next_utf8_offset(text, offset);
+            const int right = measureTextWidth(text.substr(0, next));
+            if (x < (static_cast<float>(left) + right) / 2.0f) {
+                return offset;
+            }
+            if (x < right) {
+                return next;
+            }
+            offset = next;
+            left = right;
+        }
+        return text.size();
+    }
+
+    void VK_Console::windowToPixels(float &x, float &y) const {
+        int window_width = 0;
+        int window_height = 0;
+        if (SDL_GetWindowSize(windowPtr->getSDLWindow(), &window_width, &window_height) && window_width > 0 && window_height > 0) {
+            const auto extent = windowPtr->getSwapchainExtent();
+            x *= static_cast<float>(extent.width) / window_width;
+            y *= static_cast<float>(extent.height) / window_height;
+        }
+    }
+
+    std::optional<VK_Console::TextPosition> VK_Console::selectionPosition(float x, float y, bool extend) const {
+        windowToPixels(x, y);
+        const int text_x = panel_x + 10;
+        if (!extend && (x < panel_x || x >= scrollbar_x || y >= input_y + line_height)) {
+            return std::nullopt;
+        }
+        x = std::clamp(x - text_x, 0.0f, static_cast<float>(usableTextWidth()));
+        if (y >= input_y) {
+            return TextPosition{INPUT_LINE, textOffsetAtX(displayInput(), x)};
+        }
+        const auto count = visibleRowCount();
+        if (count == 0 || (!extend && y < content_top_y)) {
+            return std::nullopt;
+        }
+        const auto row_index = static_cast<std::size_t>(std::max(0.0f, y - content_top_y) / line_height);
+        if (!extend && row_index >= count) {
+            return std::nullopt;
+        }
+        const auto &row = wrapped_cache[visibleRowStart() + std::min(row_index, count - 1)];
+        const auto offset = row_index >= count ? row.text.size() : textOffsetAtX(row.text, x);
+        return TextPosition{row.line, row.offset + offset};
+    }
+
     void VK_Console::handleEvent(const SDL_Event &event) {
         if (event.type == SDL_EVENT_KEY_DOWN && (event.key.key == SDLK_F3)) {
             toggle();
@@ -639,18 +830,36 @@ namespace mxvk {
 
         refreshVisibleLineCount();
 
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            selecting = false;
+            scrollbar_dragging = false;
+            return;
+        }
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_RIGHT) {
+            selecting = false;
+            copySelection();
+            return;
+        }
+
         if (event.type == SDL_EVENT_MOUSE_WHEEL) {
             if (event.wheel.y > 0) {
                 scrollUp(static_cast<std::size_t>(event.wheel.y));
             } else if (event.wheel.y < 0) {
                 scrollDown(static_cast<std::size_t>(-event.wheel.y));
             }
+            if (selecting) {
+                selection_end = selectionPosition(event.wheel.mouse_x, event.wheel.mouse_y, true).value_or(selection_end);
+            }
             return;
         }
 
         if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT) {
-            const int mx = event.button.x;
-            const int my = event.button.y;
+            clearSelection();
+            float x = event.button.x;
+            float y = event.button.y;
+            windowToPixels(x, y);
+            const int mx = static_cast<int>(x);
+            const int my = static_cast<int>(y);
             if (isPointInScrollbarThumb(mx, my)) {
                 scrollbar_dragging = true;
                 scrollbar_drag_offset = my - scrollbar_thumb_y;
@@ -666,19 +875,46 @@ namespace mxvk {
                 }
                 return;
             }
+            if (const auto position = selectionPosition(event.button.x, event.button.y, false)) {
+                selection_anchor = position;
+                selection_end = *position;
+                selecting = true;
+            }
         }
 
         if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
+            if (selecting) {
+                selection_end = selectionPosition(event.button.x, event.button.y, true).value_or(selection_end);
+                selecting = false;
+            }
             scrollbar_dragging = false;
             return;
         }
 
+        if (event.type == SDL_EVENT_MOUSE_MOTION && selecting) {
+            selection_end = selectionPosition(event.motion.x, event.motion.y, true).value_or(selection_end);
+            return;
+        }
+
         if (event.type == SDL_EVENT_MOUSE_MOTION && scrollbar_dragging) {
-            updateScrollFromThumbY(event.motion.y - scrollbar_drag_offset);
+            float x = event.motion.x;
+            float y = event.motion.y;
+            windowToPixels(x, y);
+            updateScrollFromThumbY(static_cast<int>(y) - scrollbar_drag_offset);
             return;
         }
 
         if (event.type == SDL_EVENT_KEY_DOWN) {
+            const auto mod = event.key.mod;
+            const bool control_v = event.key.key == SDLK_V && (mod & SDL_KMOD_CTRL);
+            const bool shift_insert = event.key.key == SDLK_INSERT && (mod & SDL_KMOD_SHIFT) && !(mod & SDL_KMOD_CTRL);
+            if ((control_v || shift_insert) && !(mod & (SDL_KMOD_ALT | SDL_KMOD_GUI))) {
+                pasteClipboard();
+                return;
+            }
+            if (event.key.key != SDLK_PAGEUP && event.key.key != SDLK_PAGEDOWN) {
+                clearInputSelection();
+            }
             switch (event.key.key) {
             case SDLK_RETURN:
             case SDLK_KP_ENTER:
@@ -686,23 +922,24 @@ namespace mxvk {
                 return;
             case SDLK_BACKSPACE:
                 if (cursor_pos > 0 && cursor_pos <= input.size()) {
-                    input.erase(cursor_pos - 1, 1);
-                    --cursor_pos;
+                    const auto previous = previous_utf8_offset(input, cursor_pos);
+                    input.erase(previous, cursor_pos - previous);
+                    cursor_pos = previous;
                 }
                 return;
             case SDLK_DELETE:
                 if (cursor_pos < input.size()) {
-                    input.erase(cursor_pos, 1);
+                    input.erase(cursor_pos, next_utf8_offset(input, cursor_pos) - cursor_pos);
                 }
                 return;
             case SDLK_LEFT:
                 if (cursor_pos > 0) {
-                    --cursor_pos;
+                    cursor_pos = previous_utf8_offset(input, cursor_pos);
                 }
                 return;
             case SDLK_RIGHT:
                 if (cursor_pos < input.size()) {
-                    ++cursor_pos;
+                    cursor_pos = next_utf8_offset(input, cursor_pos);
                 }
                 return;
             case SDLK_HOME:
@@ -735,10 +972,7 @@ namespace mxvk {
         }
 
         if (event.type == SDL_EVENT_TEXT_INPUT) {
-            if (event.text.text[0] != '\0') {
-                input.insert(cursor_pos, event.text.text);
-                cursor_pos += SDL_strlen(event.text.text);
-            }
+            insertInput(event.text.text);
         }
     }
 
@@ -775,8 +1009,12 @@ namespace mxvk {
             return out;
         };
 
-        updatePanelLayout();
+        refreshVisibleLineCount();
         ensurePanelSprite();
+        const bool has_selection = selection_anchor && *selection_anchor != selection_end;
+        if (has_selection) {
+            ensureSelectionSprite(alpha);
+        }
         ensureCursorSprite();
         ensureScrollSprites();
         const auto consoleSpriteY = [this](const int y, const int h) {
@@ -801,39 +1039,44 @@ namespace mxvk {
             panel_sprite->drawSpriteRect(panel_x, consoleSpriteY(panel_y, panel_h), panel_w, panel_h);
         }
 
-        int glyph_w = 8;
-        int glyph_h = 18;
-        if (!windowPtr->getTextDimensions("M", glyph_w, glyph_h, console_font)) {
-            glyph_h = 18;
-        }
-
-        const int line_height = std::max(1, glyph_h + 2);
         const int padding = 10;
+        const int text_x = panel_x + padding;
         const int text_width = usableTextWidth();
-        ensureWrappedCache(text_width);
+        const auto draw_selection = [&](const WrappedRow &row, int y, bool last_fragment) {
+            if (!has_selection || selection_sprite == nullptr) {
+                return;
+            }
+            const auto start = std::min(*selection_anchor, selection_end);
+            const auto end = std::max(*selection_anchor, selection_end);
+            if (row.line < start.line || row.line > end.line) {
+                return;
+            }
+            const std::size_t row_end = row.offset + row.text.size();
+            if ((row.line == start.line && start.offset > row_end) || (row.line == end.line && end.offset < row.offset)) {
+                return;
+            }
+            const auto from = row.line == start.line ? std::max(row.offset, start.offset) - row.offset : 0;
+            const auto to = row.line == end.line ? std::min(row_end, end.offset) - row.offset : row.text.size();
+            const int left = measureTextWidth(row.text.substr(0, from));
+            int right = measureTextWidth(row.text.substr(0, to));
+            if (last_fragment && row.line < end.line) {
+                right += std::max(1, measureTextWidth(" "));
+            }
+            right = std::min(right, text_width);
+            if (right > left) {
+                selection_sprite->drawSpriteRect(text_x + left, consoleSpriteY(y, line_height), right - left, line_height);
+            }
+        };
 
-        int y = panel_y + padding;
-        windowPtr->printText("MXVK Console (F3 to toggle)", panel_x + padding, y, scaledColor(info_color), console_font);
-        y += line_height;
-
-        const int input_y = panel_y + panel_h - padding - line_height;
-        const int available_height = std::max(line_height, input_y - y - 6);
-        content_top_y = y;
-        content_bottom_y = y + available_height;
-        last_visible_line_count = std::max<std::size_t>(1, static_cast<std::size_t>(available_height / line_height));
-        if (follow_tail) {
-            scroll_offset = 0;
-        }
-
-        const std::size_t max_offset = maxScrollOffset();
-        scroll_offset = std::min(scroll_offset, max_offset);
-        updateScrollbarGeometry();
-
-        const std::size_t visible_lines = std::min(effectiveVisibleLineCount(), wrapped_cache.size());
-        const std::size_t start = (wrapped_cache.size() > visible_lines) ? (wrapped_cache.size() - visible_lines - scroll_offset) : 0;
-        const std::size_t end = std::min(wrapped_cache.size(), start + visible_lines);
+        windowPtr->printText("MXVK Console (F3 to toggle)", text_x, panel_y + padding, scaledColor(info_color), console_font);
+        int y = content_top_y;
+        const std::size_t start = visibleRowStart();
+        const std::size_t end = start + visibleRowCount();
         for (std::size_t i = start; i < end; ++i) {
-            windowPtr->printText(wrapped_cache[i].text, panel_x + padding, y, scaledColor(wrapped_cache[i].color), console_font);
+            const auto &row = wrapped_cache[i];
+            const bool last_fragment = i + 1 == wrapped_cache.size() || wrapped_cache[i + 1].line != row.line;
+            draw_selection(row, y, last_fragment);
+            windowPtr->printText(row.text, text_x, y, scaledColor(row.color), console_font);
             y += line_height;
         }
 
@@ -876,15 +1119,16 @@ namespace mxvk {
 
         cursor_pos = std::min(cursor_pos, input.size());
 
-        const std::string line = promptText + input;
-        windowPtr->printText(line, panel_x + padding, input_y, scaledColor(prompt_color), console_font);
+        const WrappedRow prompt_row{displayInput(), prompt_color, INPUT_LINE, 0};
+        draw_selection(prompt_row, input_y, true);
+        windowPtr->printText(prompt_row.text, text_x, input_y, scaledColor(prompt_color), console_font);
 
         if (cursor_visible && cursor_sprite != nullptr) {
             int prefix_width = 0;
             int prefix_height = 0;
-            const std::string prefix = promptText + input.substr(0, cursor_pos);
+            const std::string prefix = prompt_row.text.substr(0, promptText.size() + cursor_pos);
             if (!windowPtr->getTextDimensions(prefix, prefix_width, prefix_height, console_font)) {
-                prefix_width = static_cast<int>((promptText.size() + cursor_pos) * static_cast<std::size_t>(glyph_w));
+                prefix_width = static_cast<int>((promptText.size() + cursor_pos) * 8);
             }
 
             // Draw a VS Code-like thin insertion caret at the text boundary.

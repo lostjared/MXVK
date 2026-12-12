@@ -6,12 +6,15 @@
 
 #include <SDL3/SDL.h>
 
+#include <compare>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <iosfwd>
 #include <limits>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "mxvk_text.hpp"
@@ -41,7 +44,7 @@ namespace mxvk {
         /** @brief Change only the console font, leaving the window default font unchanged. */
         void setFont(const std::string &fontPath, int fontSize);
 
-        /** @brief Handle keyboard/text events for the console. */
+        /** @brief Handle keyboard, text, and mouse events for the console. */
         void handleEvent(const SDL_Event &event);
 
         /** @brief Draw the current console overlay. Call once per frame from `proc()`. */
@@ -108,6 +111,34 @@ namespace mxvk {
             SDL_Color color;
         };
 
+        struct WrappedRow {
+            std::string text;
+            SDL_Color color;
+            std::size_t line;
+            std::size_t offset;
+        };
+
+        struct TextPosition {
+            std::size_t line;
+            std::size_t offset;
+            auto operator<=>(const TextPosition &) const = default;
+        };
+
+        static constexpr std::size_t INPUT_LINE = std::numeric_limits<std::size_t>::max();
+
+        void clearSelection() noexcept;
+        void clearInputSelection() noexcept;
+        void copySelection();
+        void pasteClipboard();
+        void insertInput(std::string_view text);
+        [[nodiscard]] std::string displayInput() const;
+        void ensureSelectionSprite(float alpha);
+        void windowToPixels(float &x, float &y) const;
+        [[nodiscard]] std::optional<TextPosition> selectionPosition(float x, float y, bool extend) const;
+        [[nodiscard]] std::size_t visibleRowStart() const noexcept;
+        [[nodiscard]] std::size_t visibleRowCount() const noexcept;
+        [[nodiscard]] std::size_t textOffsetAtX(const std::string &text, float x) const;
+
         void pushOutputLine(std::string line);
         void pushOutputLine(std::string line, SDL_Color color);
         void trimOutputToLimits();
@@ -137,6 +168,8 @@ namespace mxvk {
 
         VK_Window *windowPtr = nullptr;
         VK_Sprite *panel_sprite = nullptr;
+        VK_Sprite *selection_sprite = nullptr;
+        Uint8 selection_alpha = 0;
         VK_Sprite *cursor_sprite = nullptr;
         VK_Sprite *scroll_track_sprite = nullptr;
         VK_Sprite *scroll_thumb_sprite = nullptr;
@@ -154,6 +187,8 @@ namespace mxvk {
         int panel_y = 12;
         int panel_w = 640;
         int panel_h = 320;
+        int line_height = 1;
+        int input_y = 0;
         int content_top_y = 0;
         int content_bottom_y = 0;
         int scrollbar_x = 0;
@@ -173,10 +208,14 @@ namespace mxvk {
         std::string promptText = "> ";
         std::string input{};
         std::deque<OutputLine> lines{};
+        std::optional<TextPosition> selection_anchor;
+        TextPosition selection_end{};
+        bool selecting = false;
+        std::size_t first_output_line = 0;
         std::size_t total_line_chars = 0;
         mutable bool wrapped_cache_dirty = true;
         mutable int wrapped_cache_width = -1;
-        mutable std::vector<OutputLine> wrapped_cache{};
+        mutable std::vector<WrappedRow> wrapped_cache{};
         mutable std::size_t wrapped_cache_line_count = 0;
         std::vector<std::string> history{};
         int history_index = -1;
